@@ -444,7 +444,10 @@ class Pix2StructDocVQAPipeline:
         processor = Pix2StructProcessor.from_pretrained(location, **common)
         if not getattr(processor.image_processor, "is_vqa", False):
             raise RuntimeError("snapshot image processor is not the VQA variant (is_vqa=False); refusing")
-        model = Pix2StructForConditionalGeneration.from_pretrained(location, dtype=torch.float32, **common)
+        # transformers 5.x defaults Pix2Struct to sdpa; eager reproduces the 4.57.6 training numerics.
+        model = Pix2StructForConditionalGeneration.from_pretrained(
+            location, dtype=torch.float32, attn_implementation="eager", **common
+        )
         model = model.eval().to(resolved_device)
         for param in model.parameters():
             param.requires_grad_(False)
