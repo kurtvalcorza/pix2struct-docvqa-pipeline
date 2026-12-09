@@ -156,6 +156,32 @@ def header_font_bytes() -> bytes:
     return bytes(data)
 
 
+def encode_vqa_inputs(
+    image_processor: Any,
+    images: Sequence[Image.Image],
+    questions: Sequence[str],
+    font_bytes: bytes,
+    **kwargs: Any,
+) -> Any:
+    """Encode (page, question) pairs for the VQA model: the question is rendered as the header in
+    ``font_bytes`` by the processor's own ``render_header``, then the processor runs with ``is_vqa=False``
+    so it does not render a header again; ``kwargs`` (e.g. ``max_patches``) go to that call. transformers
+    5.x refuses ``font_bytes`` as a call kwarg, and without it the processor would fetch
+    ``ybelkada/fonts/Arial.TTF`` from the Hub."""
+    import numpy as np
+    import torch
+
+    if len(images) != len(questions):
+        raise ValueError(f"{len(images)} images but {len(questions)} questions")
+    rendered = []
+    for image, question in zip(images, questions, strict=True):
+        # Channel-first uint8, the layout the processor's own preparation hands to render_header.
+        pixels = torch.from_numpy(np.asarray(image.convert("RGB"), dtype=np.uint8).transpose(2, 0, 1).copy())
+        with_header = image_processor.render_header(pixels, question, font_bytes=font_bytes)
+        rendered.append(Image.fromarray(np.asarray(with_header, dtype=np.uint8).transpose(1, 2, 0)))
+    return image_processor(rendered, is_vqa=False, return_tensors="pt", **kwargs)
+
+
 def normalize_answer(text: str) -> str:
     """Answer normalisation: lower-case, then strip leading/trailing whitespace.
 
@@ -418,18 +444,20 @@ class Pix2StructDocVQAPipeline:
         processor = Pix2StructProcessor.from_pretrained(location, **common)
         if not getattr(processor.image_processor, "is_vqa", False):
             raise RuntimeError("snapshot image processor is not the VQA variant (is_vqa=False); refusing")
-        model = Pix2StructForConditionalGeneration.from_pretrained(location, dtype=torch.float32, **common)
+        # transformers 5.x defaults Pix2Struct to sdpa; eager reproduces the 4.57.6 training numerics.
+        model = Pix2StructForConditionalGeneration.from_pretrained(
+            location, dtype=torch.float32, attn_implementation="eager", **common
+        )
         model = model.eval().to(resolved_device)
         for param in model.parameters():
             param.requires_grad_(False)
 
         def runner(image: Image.Image, question: str, max_new_tokens: int) -> dict[str, Any]:
-            # The image processor is called directly: Pix2StructProcessor.__call__ drops the
-            # font_bytes kwarg, and font_bytes is what replaces the default Hub font download
-            # (see header_font_bytes). The VQA processor renders the question as the header.
-            inputs = processor.image_processor(
-                image, header_text=question, return_tensors="pt", font_bytes=font_bytes
-            ).to(resolved_device)
+            # The question is rendered as the header in the bundled font (see header_font_bytes and
+            # encode_vqa_inputs), which replaces the default Hub font download.
+            inputs = encode_vqa_inputs(processor.image_processor, [image], [question], font_bytes).to(
+                resolved_device
+            )
             with torch.inference_mode():
                 generated = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
             # Encoder-decoder: the output holds only decoder tokens (decoder_start + answer + eos).
@@ -530,12 +558,12 @@ class Pix2StructDocVQAPipeline:
     def _training_inputs(self, records: Sequence[Mapping[str, Any]]) -> Any:
         model, processor = self._require_model()
         device = next(model.parameters()).device
-        return processor.image_processor(
-            images=[record["image"] for record in records],
-            header_text=[record["question"] for record in records],
+        return encode_vqa_inputs(
+            processor.image_processor,
+            [record["image"] for record in records],
+            [record["question"] for record in records],
+            self._font_bytes,
             max_patches=MAX_PATCHES,
-            return_tensors="pt",
-            font_bytes=self._font_bytes,
         ).to(device)
 
     def adapt(
